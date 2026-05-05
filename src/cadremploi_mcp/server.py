@@ -1,8 +1,12 @@
 import logging
 import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from .scraper import CadremploiScraper
 
@@ -11,8 +15,32 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-# host et port configurables via PORT (Render) ou FASTMCP_PORT
 _port = int(os.environ.get("PORT", os.environ.get("FASTMCP_PORT", 8000)))
+
+_scraper: CadremploiScraper | None = None
+
+
+@asynccontextmanager
+async def _lifespan(app: FastMCP):
+    """Initialise le scraper avec warm-up au démarrage, le ferme à l'arrêt."""
+    global _scraper
+    _scraper = CadremploiScraper()
+    await _scraper.warmup()
+    logger.info("Scraper Cadremploi prêt.")
+    yield
+    if _scraper:
+        await _scraper.close()
+        _scraper = None
+
+
+async def _get_scraper() -> CadremploiScraper:
+    """Retourne le scraper global, l'initialise lazily si besoin (ex: tests)."""
+    global _scraper
+    if _scraper is None:
+        _scraper = CadremploiScraper()
+        await _scraper.warmup()
+    return _scraper
+
 
 mcp = FastMCP(
     name="Cadremploi Search",
@@ -25,9 +53,36 @@ mcp = FastMCP(
     Ce site est particulièrement adapté pour les profils expérimentés, cadres,
     managers et directeurs.
     """,
+    lifespan=_lifespan,
     host="0.0.0.0",
     port=_port,
 )
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check(request: Request) -> Response:
+    """Vérifie que le serveur et Cadremploi sont accessibles."""
+    timestamp = datetime.now(timezone.utc).isoformat()
+    try:
+        scraper = await _get_scraper()
+        jobs = await scraper.search("manager", "France", "all", limit=3)
+        return JSONResponse({
+            "status": "ok",
+            "cadremploi_reachable": True,
+            "results_count": len(jobs),
+            "timestamp": timestamp,
+        })
+    except Exception as e:
+        logger.error(f"Health check failed : {e}")
+        return JSONResponse(
+            {
+                "status": "error",
+                "cadremploi_reachable": False,
+                "error": str(e),
+                "timestamp": timestamp,
+            },
+            status_code=503,
+        )
 
 
 @mcp.tool()
@@ -50,7 +105,7 @@ async def search_jobs(
         Liste formatée des offres trouvées
     """
     limit = max(1, min(limit, 25))
-    scraper = CadremploiScraper()
+    scraper = await _get_scraper()
     try:
         jobs = await scraper.search(
             keywords=keywords,
@@ -81,8 +136,6 @@ async def search_jobs(
             f"Une erreur est survenue lors de la recherche sur Cadremploi : {e}\n"
             "Veuillez réessayer dans quelques instants."
         )
-    finally:
-        await scraper.close()
 
 
 @mcp.tool()
@@ -91,7 +144,7 @@ async def get_job_details(job_url: str) -> str:
     Récupère les détails complets d'une offre Cadremploi.
 
     Args:
-        job_url: URL complète de l'offre (ex: https://www.cadremploi.fr/emploi/offre/...)
+        job_url: URL complète de l'offre (ex: https://www.cadremploi.fr/emploi/detail_offre?offreId=...)
 
     Returns:
         Description complète, critères et informations entreprise
@@ -99,7 +152,7 @@ async def get_job_details(job_url: str) -> str:
     if "cadremploi.fr" not in job_url:
         return "L'URL fournie ne semble pas être une offre Cadremploi valide."
 
-    scraper = CadremploiScraper()
+    scraper = await _get_scraper()
     try:
         details = await scraper.get_job_details(job_url)
 
@@ -126,15 +179,16 @@ async def get_job_details(job_url: str) -> str:
         if not description and not criteria and not company_desc:
             return (
                 "Impossible de récupérer les détails de cette offre.\n"
-                "La page a peut-être changé de structure ou l'offre n'est plus disponible."
+                f"Lien direct : {job_url}"
             )
 
         return "\n".join(lines)
     except Exception as e:
         logger.error(f"Erreur dans get_job_details : {e}")
-        return f"Erreur lors de la récupération des détails : {e}"
-    finally:
-        await scraper.close()
+        return (
+            f"Erreur lors de la récupération des détails : {e}\n"
+            f"Essayez d'ouvrir directement : {job_url}"
+        )
 
 
 @mcp.tool()
@@ -158,7 +212,7 @@ async def search_and_analyze(
     Returns:
         Offres avec score de correspondance si profil fourni
     """
-    scraper = CadremploiScraper()
+    scraper = await _get_scraper()
     try:
         jobs = await scraper.search(
             keywords=keywords,
@@ -178,6 +232,7 @@ async def search_and_analyze(
             "",
         ]
 
+        profile_keywords: set[str] = set()
         if user_profile:
             lines += [
                 f"**Profil analysé** : {user_profile}",
@@ -194,15 +249,18 @@ async def search_and_analyze(
             lines.append(job.to_markdown())
 
             if user_profile:
-                # Score simple basé sur les mots-clés communs
+                stop_words = {
+                    "de", "la", "le", "les", "du", "des", "en", "et", "ou",
+                    "un", "une", "à", "au", "aux", "l", "d",
+                }
                 job_text = f"{job.title} {job.company} {job.description_snippet}".lower()
                 job_words = set(job_text.split())
-                common = profile_keywords & job_words
-                # Mots fonctionnels à exclure du scoring
-                stop_words = {"de", "la", "le", "les", "du", "des", "en", "et", "ou", "un", "une", "à", "au", "aux"}
-                meaningful_common = common - stop_words
+                meaningful_common = (profile_keywords & job_words) - stop_words
                 score = min(100, len(meaningful_common) * 10)
-                lines.append(f"\n🎯 **Score de correspondance** : {score}% ({len(meaningful_common)} mots-clés en commun)")
+                lines.append(
+                    f"\n🎯 **Score de correspondance** : {score}%"
+                    f" ({len(meaningful_common)} mots-clés en commun)"
+                )
 
             lines.append("")
 
@@ -210,8 +268,6 @@ async def search_and_analyze(
     except Exception as e:
         logger.error(f"Erreur dans search_and_analyze : {e}")
         return f"Erreur lors de la recherche et analyse : {e}"
-    finally:
-        await scraper.close()
 
 
 def main():
