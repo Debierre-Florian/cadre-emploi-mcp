@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from urllib.parse import urlencode, urljoin, urlparse, parse_qs
 
@@ -22,23 +23,37 @@ CONTRACT_TYPE_MAP = {
     "Alternance": "Alternance",
 }
 
+# Chrome 136 — empreinte TLS récente + Client Hints que Cloudflare vérifie
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     "Upgrade-Insecure-Requests": "1",
-    "Connection": "keep-alive",
+    "sec-ch-ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-dest": "document",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-site": "none",
+    "sec-fetch-user": "?1",
 }
+
+# Proxy optionnel (ex: ScraperAPI, BrightData) pour contourner le blocage IP cloud
+# Format : http://user:pass@proxy.host:port  ou  http://apikey@proxy.host:port
+_PROXY = os.environ.get("SCRAPER_PROXY", "")
 
 
 class CadremploiScraper:
     """Scraper asynchrone pour les offres d'emploi Cadremploi.fr."""
 
     def __init__(self):
-        self._session = AsyncSession(impersonate="chrome131")
+        proxy_kwargs = {"proxy": _PROXY} if _PROXY else {}
+        self._session = AsyncSession(impersonate="chrome136", **proxy_kwargs)
         self._warmed_up = False
         self._warmup_lock = asyncio.Lock()
+        if _PROXY:
+            logger.info(f"Proxy actif : {_PROXY.split('@')[-1]}")
 
     async def warmup(self) -> None:
         """Visite la page d'accueil pour initialiser les cookies de session."""
@@ -63,49 +78,41 @@ class CadremploiScraper:
             params["page"] = page
         return f"{SEARCH_URL}?{urlencode(params)}"
 
-    async def _get_page(self, url: str, referer: str = BASE_URL) -> BeautifulSoup | None:
-        """Télécharge une page et retourne le BeautifulSoup parsé."""
+    async def _get_page_raw(self, url: str, referer: str = BASE_URL):
+        """Retourne (response, soup) bruts sans lever d'exception."""
         await self._ensure_warmed_up()
-        headers = {**HEADERS, "Referer": referer}
+        headers = {**HEADERS, "Referer": referer,
+                   "sec-fetch-site": "none" if referer == BASE_URL else "same-origin"}
         try:
             response = await self._session.get(url, headers=headers, timeout=20)
-
             if response.status_code in (429, 403):
-                logger.warning(f"HTTP {response.status_code} sur {url} — warmup et retry dans 3s...")
+                logger.warning(f"HTTP {response.status_code} sur {url} — retry dans 3s...")
                 await asyncio.sleep(3)
                 self._warmed_up = False
                 await self._ensure_warmed_up()
                 response = await self._session.get(url, headers=headers, timeout=20)
-
-            if response.status_code != 200:
-                logger.warning(f"HTTP {response.status_code} inattendu pour {url}")
-                return None
-
-            return BeautifulSoup(response.text, "lxml")
+            return response
         except Exception as e:
             logger.error(f"Erreur requête {url} : {e}")
             return None
 
+    async def _get_page(self, url: str, referer: str = BASE_URL) -> BeautifulSoup | None:
+        """Télécharge une page et retourne le BeautifulSoup parsé."""
+        response = await self._get_page_raw(url, referer)
+        if response is None or response.status_code != 200:
+            if response is not None:
+                logger.warning(f"HTTP {response.status_code} inattendu pour {url}")
+            return None
+        return BeautifulSoup(response.text, "lxml")
+
     async def _get_page_with_status(self, url: str, referer: str = BASE_URL):
-        """Comme _get_page mais retourne aussi le status code pour les messages d'erreur."""
-        await self._ensure_warmed_up()
-        headers = {**HEADERS, "Referer": referer}
-        try:
-            response = await self._session.get(url, headers=headers, timeout=20)
-
-            if response.status_code in (429, 403):
-                await asyncio.sleep(3)
-                self._warmed_up = False
-                await self._ensure_warmed_up()
-                response = await self._session.get(url, headers=headers, timeout=20)
-
-            if response.status_code != 200:
-                return None, response.status_code
-
-            return BeautifulSoup(response.text, "lxml"), 200
-        except Exception as e:
-            logger.error(f"Erreur requête {url} : {e}")
+        """Comme _get_page mais retourne aussi le status code."""
+        response = await self._get_page_raw(url, referer)
+        if response is None:
             return None, None
+        if response.status_code != 200:
+            return None, response.status_code
+        return BeautifulSoup(response.text, "lxml"), 200
 
     # -------------------------------------------------------------------------
     # Parsing via le payload SSR Nuxt (__NUXT_DATA__) — méthode principale
@@ -394,6 +401,35 @@ class CadremploiScraper:
             "description": description or "Description non disponible.",
             "criteria": criteria,
             "company_description": company_description,
+        }
+
+    async def diagnose(self) -> dict:
+        """Diagnostic : retourne ce que Cadremploi renvoie depuis ce serveur."""
+        test_url = f"{SEARCH_URL}?{urlencode({'quoi': 'manager', 'ou': 'France'})}"
+        response = await self._get_page_raw(test_url, referer=BASE_URL)
+        if response is None:
+            return {"error": "Connexion impossible à Cadremploi", "url": test_url}
+
+        html = response.text
+        soup = BeautifulSoup(html, "lxml")
+        title = soup.title.string.strip() if soup.title else "(no title)"
+        has_nuxt = bool(soup.find("script", id="__NUXT_DATA__"))
+        nuxt_size = len(soup.find("script", id="__NUXT_DATA__").string or "") if has_nuxt else 0
+        job_cards = len(soup.find_all(class_="job-posting-card"))
+        nuxt_jobs = len(self._parse_nuxt_jobs(soup)) if has_nuxt else 0
+
+        return {
+            "url": test_url,
+            "http_status": response.status_code,
+            "page_title": title,
+            "has_nuxt_data": has_nuxt,
+            "nuxt_data_size_bytes": nuxt_size,
+            "job_posting_cards_html": job_cards,
+            "jobs_from_nuxt": nuxt_jobs,
+            "response_size_bytes": len(html),
+            "proxy_active": bool(_PROXY),
+            "impersonate": "chrome136",
+            "html_preview": html[:500].replace("\n", " "),
         }
 
     async def close(self) -> None:

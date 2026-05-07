@@ -108,6 +108,20 @@ async def health_check(request: Request) -> Response:
         return JSONResponse(payload, status_code=503)
 
 
+@mcp.custom_route("/debug/scrape", methods=["GET"])
+async def debug_scrape(request: Request) -> Response:
+    """Diagnostic : montre exactement ce que Cadremploi retourne depuis ce serveur.
+    Utile pour diagnostiquer les blocages IP/Cloudflare en production (Render, etc.).
+    """
+    try:
+        scraper = await _get_scraper()
+        info = await scraper.diagnose()
+        return JSONResponse(info)
+    except Exception as e:
+        logger.error(f"Debug scrape error: {e}")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
 @mcp.tool()
 async def search_jobs(
     keywords: str,
