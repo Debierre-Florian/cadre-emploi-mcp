@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -18,6 +19,10 @@ logger = logging.getLogger(__name__)
 _port = int(os.environ.get("PORT", os.environ.get("FASTMCP_PORT", 8000)))
 
 _scraper: CadremploiScraper | None = None
+
+# Cache du health check : évite de spammer Cadremploi à chaque ping Render (toutes les ~10s)
+_health_cache: dict = {"status": None, "ts": 0.0}
+_HEALTH_TTL = 300  # secondes (5 min)
 
 
 @asynccontextmanager
@@ -61,28 +66,46 @@ mcp = FastMCP(
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request: Request) -> Response:
-    """Vérifie que le serveur et Cadremploi sont accessibles."""
+    """Vérifie que le serveur est opérationnel.
+
+    La connectivité Cadremploi est testée au plus une fois par 5 minutes
+    pour éviter le rate-limiting lors des pings fréquents de Render.
+    """
+    global _health_cache
+    now = time.monotonic()
     timestamp = datetime.now(timezone.utc).isoformat()
+
+    # Réponse rapide si le cache est encore frais
+    if _health_cache["status"] is not None and (now - _health_cache["ts"]) < _HEALTH_TTL:
+        cached = _health_cache["status"]
+        cached["timestamp"] = timestamp
+        cached["cached"] = True
+        code = 200 if cached.get("cadremploi_reachable") else 503
+        return JSONResponse(cached, status_code=code)
+
     try:
         scraper = await _get_scraper()
         jobs = await scraper.search("manager", "France", "all", limit=3)
-        return JSONResponse({
+        payload = {
             "status": "ok",
             "cadremploi_reachable": True,
             "results_count": len(jobs),
             "timestamp": timestamp,
-        })
+            "cached": False,
+        }
+        _health_cache = {"status": payload.copy(), "ts": now}
+        return JSONResponse(payload)
     except Exception as e:
         logger.error(f"Health check failed : {e}")
-        return JSONResponse(
-            {
-                "status": "error",
-                "cadremploi_reachable": False,
-                "error": str(e),
-                "timestamp": timestamp,
-            },
-            status_code=503,
-        )
+        payload = {
+            "status": "error",
+            "cadremploi_reachable": False,
+            "error": str(e),
+            "timestamp": timestamp,
+            "cached": False,
+        }
+        _health_cache = {"status": payload.copy(), "ts": now}
+        return JSONResponse(payload, status_code=503)
 
 
 @mcp.tool()

@@ -1,1 +1,1 @@
-web: python -m cadremploi_mcp.server
+web: uv run cadremploi-mcp
