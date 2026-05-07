@@ -148,16 +148,22 @@ class CadremploiScraper:
 
     async def _search_via_api(
         self, keywords: str, location: str, contract_type: str, limit: int
-    ) -> list[JobListing]:
-        """Recherche via l'API JSON interne de Cadremploi."""
+    ) -> tuple[list[JobListing], bool]:
+        """Recherche via l'API JSON interne.
+
+        Returns:
+            (jobs, api_ok) — api_ok=True si l'API a répondu correctement
+            (même si 0 offres trouvées), False seulement si erreur réseau/HTTP.
+        """
         await self._ensure_warmed_up()
         results: list[JobListing] = []
         page = 1
-        per_page = 25  # Cadremploi renvoie 25 offres par page
+        per_page = 25
+        api_responded = False
 
         while len(results) < limit:
             payload = self._build_api_payload(keywords, location, contract_type, page)
-            logger.info(f"API jobs_list page={page} payload={payload}")
+            logger.info(f"POST jobs_list page={page} payload={json.dumps(payload, ensure_ascii=False)}")
             try:
                 response = await self._session.post(
                     JOBS_LIST_API,
@@ -166,16 +172,19 @@ class CadremploiScraper:
                     timeout=20,
                 )
                 if response.status_code != 200:
-                    logger.warning(f"API jobs_list HTTP {response.status_code}")
-                    break
+                    logger.warning(f"API jobs_list HTTP {response.status_code} — pas de fallback HTML")
+                    return results, api_responded
                 data = response.json()
+                api_responded = True
             except Exception as e:
                 logger.error(f"Erreur API jobs_list : {e}")
-                break
+                return results, api_responded
 
+            total = data.get("total", 0)
             jobs_raw = data.get("jobPostings", [])
+            logger.info(f"API jobs_list page={page} : total={total}, returned={len(jobs_raw)}")
+
             if not jobs_raw:
-                logger.info(f"API jobs_list : plus d'offres à la page {page}.")
                 break
 
             for raw_job in jobs_raw:
@@ -191,8 +200,8 @@ class CadremploiScraper:
             page += 1
             await asyncio.sleep(0.3)
 
-        logger.info(f"API search : {len(results)} offres récupérées.")
-        return results
+        logger.info(f"API search terminée : {len(results)} offres.")
+        return results, api_responded
 
     # -------------------------------------------------------------------------
     # Fallback 1 : payload SSR Nuxt (__NUXT_DATA__)
@@ -363,15 +372,22 @@ class CadremploiScraper:
         contract_type: str = "all",
         limit: int = 10,
     ) -> list[JobListing]:
-        """Recherche des offres via l'API JSON, avec fallbacks SSR + CSS."""
+        """Recherche des offres.
 
-        # Méthode 1 : API JSON (ne dépend pas de Cloudflare HTML)
-        results = await self._search_via_api(keywords, location, contract_type, limit)
-        if results:
+        L'API JSON est la source unique de vérité. Le fallback HTML/SSR n'est
+        utilisé QUE si l'API est indisponible (erreur réseau ou HTTP non-200).
+        Si l'API répond avec 0 offres, on retourne 0 — pas de fallback, sinon
+        on retournerait les offres promotionnelles du SSR (toujours les mêmes,
+        indépendantes de la requête).
+        """
+        results, api_responded = await self._search_via_api(keywords, location, contract_type, limit)
+
+        if api_responded:
+            # L'API a répondu (même avec 0 résultats) → résultat fiable
             return results[:limit]
 
-        # Méthode 2 : SSR Nuxt (__NUXT_DATA__) + CSS — uniquement si l'API échoue
-        logger.warning("API jobs_list vide, tentative SSR + CSS...")
+        # Fallback uniquement si l'API a échoué (réseau / 500 / etc.)
+        logger.warning("API jobs_list indisponible, fallback SSR + CSS...")
         from urllib.parse import urlencode
         params = {"quoi": keywords, "ou": location}
         if contract_type != "all" and contract_type in CONTRACT_TYPE_MAP:
