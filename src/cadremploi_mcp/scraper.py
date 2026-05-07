@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from urllib.parse import urlencode, urljoin, urlparse, parse_qs
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://www.cadremploi.fr"
 SEARCH_URL = f"{BASE_URL}/emploi/liste_offres"
 
+# Endpoint JSON interne utilisé par le frontend Nuxt après hydratation.
+# Accepte {keywords, location, contractTypes, page} et retourne {jobPostings, total}.
+# Ne passe pas par Cloudflare HTML — fonctionne depuis les IPs datacenter (Render).
+JOBS_LIST_API = f"{BASE_URL}/emploi/api/jobs_list"
+DETAIL_URL = f"{BASE_URL}/emploi/detail_offre"
+
+# Correspondance des valeurs MCP → valeurs Cadremploi pour contractTypes
 CONTRACT_TYPE_MAP = {
     "CDI": "CDI",
     "CDD": "CDD",
@@ -23,8 +30,7 @@ CONTRACT_TYPE_MAP = {
     "Alternance": "Alternance",
 }
 
-# Chrome 136 — empreinte TLS récente + Client Hints que Cloudflare vérifie
-HEADERS = {
+HEADERS_HTML = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -39,13 +45,27 @@ HEADERS = {
     "sec-fetch-user": "?1",
 }
 
-# Proxy optionnel (ex: ScraperAPI, BrightData) pour contourner le blocage IP cloud
-# Format : http://user:pass@proxy.host:port  ou  http://apikey@proxy.host:port
+HEADERS_JSON = {
+    **HEADERS_HTML,
+    "Accept": "application/json, text/plain, */*",
+    "Content-Type": "application/json",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
+}
+
 _PROXY = os.environ.get("SCRAPER_PROXY", "")
 
 
 class CadremploiScraper:
-    """Scraper asynchrone pour les offres d'emploi Cadremploi.fr."""
+    """Scraper asynchrone pour les offres d'emploi Cadremploi.fr.
+
+    Stratégie :
+    1. Appel POST /emploi/api/jobs_list (API JSON interne Nuxt) — principale.
+       Requiert une session initialisée (cookies) mais ne passe pas par Cloudflare.
+    2. Fallback : parsing du payload __NUXT_DATA__ dans le HTML SSR.
+    3. Fallback CSS : sélecteurs job-posting-card si __NUXT_DATA__ absent.
+    """
 
     def __init__(self):
         proxy_kwargs = {"proxy": _PROXY} if _PROXY else {}
@@ -56,9 +76,13 @@ class CadremploiScraper:
             logger.info(f"Proxy actif : {_PROXY.split('@')[-1]}")
 
     async def warmup(self) -> None:
-        """Visite la page d'accueil pour initialiser les cookies de session."""
+        """Visite la page d'accueil + liste_offres pour initialiser les cookies."""
         try:
-            await self._session.get(BASE_URL, headers=HEADERS, timeout=15)
+            await self._session.get(BASE_URL, headers=HEADERS_HTML, timeout=15)
+            await self._session.get(
+                f"{SEARCH_URL}?quoi=manager&ou=France",
+                headers=HEADERS_HTML, timeout=15,
+            )
             self._warmed_up = True
             logger.info("Warm-up Cadremploi réussi.")
         except Exception as e:
@@ -70,23 +94,239 @@ class CadremploiScraper:
                 if not self._warmed_up:
                     await self.warmup()
 
-    def _build_search_url(self, keywords: str, location: str, contract_type: str, page: int = 1) -> str:
-        params = {"quoi": keywords, "ou": location}
+    # -------------------------------------------------------------------------
+    # Méthode principale : API JSON POST
+    # -------------------------------------------------------------------------
+
+    def _build_api_payload(
+        self, keywords: str, location: str, contract_type: str, page: int
+    ) -> dict:
+        payload: dict = {"keywords": keywords, "location": location, "page": page}
         if contract_type != "all" and contract_type in CONTRACT_TYPE_MAP:
-            params["type_contrat"] = CONTRACT_TYPE_MAP[contract_type]
-        if page > 1:
-            params["page"] = page
-        return f"{SEARCH_URL}?{urlencode(params)}"
+            payload["contractTypes"] = [CONTRACT_TYPE_MAP[contract_type]]
+        return payload
+
+    def _job_from_api(self, raw: dict) -> JobListing | None:
+        """Convertit un objet de l'API JSON en JobListing."""
+        try:
+            title = raw.get("title", "")
+            if not title or not isinstance(title, str):
+                return None
+
+            job_id = str(raw.get("id", ""))
+            url_path = raw.get("url", "")
+            job_url = url_path if str(url_path).startswith("http") else f"{BASE_URL}{url_path}"
+
+            company_raw = raw.get("company") or {}
+            company = (
+                company_raw.get("name", "Entreprise non précisée")
+                if isinstance(company_raw, dict)
+                else str(company_raw)
+            ) or "Entreprise non précisée"
+
+            snippet_html = raw.get("snippet", "") or ""
+            snippet = BeautifulSoup(snippet_html, "lxml").get_text(strip=True) if snippet_html else ""
+
+            salary_raw = raw.get("salary", "") or ""
+            salary = str(salary_raw) if salary_raw and salary_raw != "?" else "Non précisé"
+
+            return JobListing(
+                id=job_id,
+                title=title,
+                company=company,
+                location=str(raw.get("location", "") or "Non précisé"),
+                posted_at=str(raw.get("date", "") or ""),
+                contract_type=str(raw.get("contract", "") or "Non précisé"),
+                salary=salary,
+                experience="Non précisé",
+                description_snippet=snippet[:300],
+                url=job_url,
+            )
+        except Exception as e:
+            logger.debug(f"Erreur parsing job API : {e}")
+            return None
+
+    async def _search_via_api(
+        self, keywords: str, location: str, contract_type: str, limit: int
+    ) -> list[JobListing]:
+        """Recherche via l'API JSON interne de Cadremploi."""
+        await self._ensure_warmed_up()
+        results: list[JobListing] = []
+        page = 1
+        per_page = 25  # Cadremploi renvoie 25 offres par page
+
+        while len(results) < limit:
+            payload = self._build_api_payload(keywords, location, contract_type, page)
+            logger.info(f"API jobs_list page={page} payload={payload}")
+            try:
+                response = await self._session.post(
+                    JOBS_LIST_API,
+                    headers={**HEADERS_JSON, "Referer": SEARCH_URL},
+                    json=payload,
+                    timeout=20,
+                )
+                if response.status_code != 200:
+                    logger.warning(f"API jobs_list HTTP {response.status_code}")
+                    break
+                data = response.json()
+            except Exception as e:
+                logger.error(f"Erreur API jobs_list : {e}")
+                break
+
+            jobs_raw = data.get("jobPostings", [])
+            if not jobs_raw:
+                logger.info(f"API jobs_list : plus d'offres à la page {page}.")
+                break
+
+            for raw_job in jobs_raw:
+                if len(results) >= limit:
+                    break
+                job = self._job_from_api(raw_job)
+                if job:
+                    results.append(job)
+
+            if len(jobs_raw) < per_page:
+                break
+
+            page += 1
+            await asyncio.sleep(0.3)
+
+        logger.info(f"API search : {len(results)} offres récupérées.")
+        return results
+
+    # -------------------------------------------------------------------------
+    # Fallback 1 : payload SSR Nuxt (__NUXT_DATA__)
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_nuxt(data: list, idx, depth: int = 0):
+        if depth > 12 or not isinstance(idx, int) or idx < 0 or idx >= len(data):
+            return idx
+        val = data[idx]
+        if isinstance(val, list):
+            if len(val) == 2 and isinstance(val[0], str) and isinstance(val[1], int):
+                return CadremploiScraper._resolve_nuxt(data, val[1], depth + 1)
+            return [CadremploiScraper._resolve_nuxt(data, i, depth + 1) for i in val]
+        elif isinstance(val, dict):
+            return {k: CadremploiScraper._resolve_nuxt(data, v, depth + 1) for k, v in val.items()}
+        return val
+
+    def _parse_nuxt_jobs(self, soup: BeautifulSoup) -> list[JobListing]:
+        sc = soup.find("script", id="__NUXT_DATA__")
+        if not sc or not sc.string:
+            return []
+        try:
+            raw = json.loads(sc.string)
+        except json.JSONDecodeError:
+            return []
+
+        resolve = lambda idx: self._resolve_nuxt(raw, idx)
+        try:
+            root = raw[1]
+            stores_marker = raw[root["data"]]
+            stores = raw[stores_marker[1]]
+            jobs_store = raw[stores["jobs-list"]]
+            job_indices = raw[jobs_store["jobPostingsExpanded"]]
+        except (KeyError, TypeError, IndexError):
+            return []
+
+        jobs: list[JobListing] = []
+        for idx in job_indices:
+            try:
+                raw_job = resolve(idx)
+                if not isinstance(raw_job, dict):
+                    continue
+                job = self._job_from_api(raw_job)
+                if job:
+                    jobs.append(job)
+            except Exception:
+                continue
+
+        logger.info(f"Nuxt data fallback : {len(jobs)} offres.")
+        return jobs
+
+    # -------------------------------------------------------------------------
+    # Fallback 2 : sélecteurs CSS
+    # -------------------------------------------------------------------------
+
+    def _parse_html_jobs(self, soup: BeautifulSoup) -> list[JobListing]:
+        from urllib.parse import parse_qs, urlparse
+
+        cards = soup.find_all(class_="job-posting-card")
+        if not cards:
+            for sel in ["article.offer", "article.job-item", "div.offer-item"]:
+                cards = soup.select(sel)
+                if cards:
+                    break
+        if not cards:
+            return []
+
+        jobs: list[JobListing] = []
+        for card in cards:
+            try:
+                link = (
+                    card.select_one("a.job-posting-card__link")
+                    or card.select_one("a.job-title")
+                    or card.select_one("a[href]")
+                )
+                if not link:
+                    continue
+                href = link.get("href", "")
+                job_url = href if href.startswith("http") else f"{BASE_URL}{href}"
+                qs = parse_qs(urlparse(href).query)
+                job_id = qs.get("offreId", [None])[0] or href
+
+                title_elem = card.select_one("a.job-title")
+                title = title_elem.get_text(strip=True) if title_elem else ""
+                if not title:
+                    continue
+
+                company_elem = card.select_one("span.company-name")
+                company = company_elem.get_text(strip=True) if company_elem else "Entreprise non précisée"
+
+                location = contract = salary = "Non précisé"
+                flex_wrap = card.select_one("div.d-flex.flex-wrap")
+                if flex_wrap:
+                    texts = [s.get_text(strip=True) for s in flex_wrap.select("div.v-sheet")]
+                    if texts:
+                        location = texts[0]
+                    if len(texts) >= 2:
+                        contract = texts[1]
+                    if len(texts) >= 3:
+                        salary = texts[2]
+
+                date_elem = card.select_one("p.text-pale-grey-40")
+                posted_at = date_elem.get_text(strip=True) if date_elem else ""
+                badge_elem = card.select_one("div.job-posting-offer-badge p")
+                if badge_elem:
+                    badge = badge_elem.get_text(strip=True)
+                    posted_at = f"{badge} · {posted_at}" if posted_at else badge
+
+                jobs.append(JobListing(
+                    id=str(job_id), title=title, company=company,
+                    location=location, posted_at=posted_at,
+                    contract_type=contract, salary=salary,
+                    experience="Non précisé", description_snippet="",
+                    url=job_url,
+                ))
+            except Exception:
+                continue
+
+        logger.info(f"CSS fallback : {len(jobs)} offres.")
+        return jobs
+
+    # -------------------------------------------------------------------------
+    # Page HTML helper
+    # -------------------------------------------------------------------------
 
     async def _get_page_raw(self, url: str, referer: str = BASE_URL):
-        """Retourne (response, soup) bruts sans lever d'exception."""
         await self._ensure_warmed_up()
-        headers = {**HEADERS, "Referer": referer,
+        headers = {**HEADERS_HTML, "Referer": referer,
                    "sec-fetch-site": "none" if referer == BASE_URL else "same-origin"}
         try:
             response = await self._session.get(url, headers=headers, timeout=20)
             if response.status_code in (429, 403):
-                logger.warning(f"HTTP {response.status_code} sur {url} — retry dans 3s...")
+                logger.warning(f"HTTP {response.status_code} sur {url} — retry 3s...")
                 await asyncio.sleep(3)
                 self._warmed_up = False
                 await self._ensure_warmed_up()
@@ -97,16 +337,14 @@ class CadremploiScraper:
             return None
 
     async def _get_page(self, url: str, referer: str = BASE_URL) -> BeautifulSoup | None:
-        """Télécharge une page et retourne le BeautifulSoup parsé."""
         response = await self._get_page_raw(url, referer)
         if response is None or response.status_code != 200:
             if response is not None:
-                logger.warning(f"HTTP {response.status_code} inattendu pour {url}")
+                logger.warning(f"HTTP {response.status_code} pour {url}")
             return None
         return BeautifulSoup(response.text, "lxml")
 
     async def _get_page_with_status(self, url: str, referer: str = BASE_URL):
-        """Comme _get_page mais retourne aussi le status code."""
         response = await self._get_page_raw(url, referer)
         if response is None:
             return None, None
@@ -115,188 +353,7 @@ class CadremploiScraper:
         return BeautifulSoup(response.text, "lxml"), 200
 
     # -------------------------------------------------------------------------
-    # Parsing via le payload SSR Nuxt (__NUXT_DATA__) — méthode principale
-    # Cadremploi est une app Nuxt qui embarque toutes les données d'offres dans
-    # un script JSON au chargement, indépendamment du rendu client.
-    # Plus fiable que les sélecteurs CSS qui peuvent changer.
-    # -------------------------------------------------------------------------
-
-    @staticmethod
-    def _resolve_nuxt(data: list, idx, depth: int = 0):
-        """Résout une référence dans le tableau aplati du payload Nuxt."""
-        if depth > 12 or not isinstance(idx, int) or idx < 0 or idx >= len(data):
-            return idx
-        val = data[idx]
-        if isinstance(val, list):
-            # Marqueurs comme ['ShallowReactive', 1] ou ['Ref', 42]
-            if len(val) == 2 and isinstance(val[0], str) and isinstance(val[1], int):
-                return CadremploiScraper._resolve_nuxt(data, val[1], depth + 1)
-            return [CadremploiScraper._resolve_nuxt(data, i, depth + 1) for i in val]
-        elif isinstance(val, dict):
-            return {
-                k: CadremploiScraper._resolve_nuxt(data, v, depth + 1)
-                for k, v in val.items()
-            }
-        return val
-
-    def _parse_nuxt_jobs(self, soup: BeautifulSoup) -> list[JobListing]:
-        """Extrait les offres depuis le payload SSR Nuxt embarqué dans la page."""
-        sc = soup.find("script", id="__NUXT_DATA__")
-        if not sc or not sc.string:
-            logger.debug("Pas de __NUXT_DATA__ dans la page.")
-            return []
-
-        try:
-            raw = json.loads(sc.string)
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON invalide dans __NUXT_DATA__ : {e}")
-            return []
-
-        resolve = lambda idx: self._resolve_nuxt(raw, idx)
-
-        try:
-            # data[1] = root state {data: 2, ...}
-            # data[2] = ShallowReactive marker → data[3]
-            # data[3] = stores dict {'jobs-list': 4, ...}
-            # data[4] = jobs-list store {jobPostingsExpanded: N, ...}
-            root = raw[1]
-            stores_marker = raw[root["data"]]
-            stores = raw[stores_marker[1]]
-            jobs_store = raw[stores["jobs-list"]]
-            job_indices = raw[jobs_store["jobPostingsExpanded"]]
-        except (KeyError, TypeError, IndexError, ValueError) as e:
-            logger.warning(f"Structure __NUXT_DATA__ inattendue : {e}")
-            return []
-
-        jobs: list[JobListing] = []
-        for idx in job_indices:
-            try:
-                raw_job = resolve(idx)
-                if not isinstance(raw_job, dict):
-                    continue
-
-                title = raw_job.get("title", "")
-                if not title or not isinstance(title, str):
-                    continue
-
-                url_path = raw_job.get("url", "")
-                job_url = url_path if str(url_path).startswith("http") else f"{BASE_URL}{url_path}"
-
-                company_raw = raw_job.get("company") or {}
-                company = (
-                    company_raw.get("name", "Entreprise non précisée")
-                    if isinstance(company_raw, dict)
-                    else str(company_raw)
-                ) or "Entreprise non précisée"
-
-                snippet_html = raw_job.get("snippet", "") or ""
-                snippet = BeautifulSoup(snippet_html, "lxml").get_text(strip=True) if snippet_html else ""
-
-                badges = raw_job.get("offerBadges") or []
-                badge_labels = [b["label"] for b in badges if isinstance(b, dict) and b.get("label")]
-                date_str = raw_job.get("date", "") or ""
-                if badge_labels:
-                    date_str = f"{', '.join(badge_labels)} · {date_str}" if date_str else ", ".join(badge_labels)
-
-                jobs.append(JobListing(
-                    id=str(raw_job.get("id", idx)),
-                    title=title,
-                    company=company,
-                    location=str(raw_job.get("location", "") or "Non précisé"),
-                    posted_at=date_str,
-                    contract_type=str(raw_job.get("contract", "") or "Non précisé"),
-                    salary=str(raw_job.get("salary", "") or "Non précisé"),
-                    experience="Non précisé",
-                    description_snippet=snippet[:300],
-                    url=job_url,
-                ))
-            except Exception as e:
-                logger.debug(f"Erreur parsing job Nuxt idx={idx} : {e}")
-
-        logger.info(f"Nuxt data : {len(jobs)} offres extraites.")
-        return jobs
-
-    # -------------------------------------------------------------------------
-    # Parsing HTML fallback (sélecteurs CSS)
-    # Utilisé uniquement si __NUXT_DATA__ n'est pas disponible.
-    # -------------------------------------------------------------------------
-
-    def _extract_job_cards(self, soup: BeautifulSoup) -> list:
-        cards = soup.find_all(class_="job-posting-card")
-        if cards:
-            return cards
-        for selector in ["article.offer", "article.job-item", "div.offer-item", "[data-testid='offer-card']"]:
-            found = soup.select(selector)
-            if found:
-                logger.debug(f"Fallback HTML '{selector}' : {len(found)} résultats")
-                return found
-        logger.warning("Aucune card HTML trouvée (ni Nuxt data, ni sélecteurs CSS).")
-        return []
-
-    def _parse_job_card(self, card) -> JobListing | None:
-        try:
-            link = (
-                card.select_one("a.job-posting-card__link")
-                or card.select_one("a.job-title")
-                or card.select_one("a[href]")
-            )
-            if not link:
-                return None
-            href = link.get("href", "")
-            job_url = href if href.startswith("http") else urljoin(BASE_URL, href)
-
-            qs = parse_qs(urlparse(href).query)
-            job_id = qs.get("offreId", [None])[0]
-            if not job_id:
-                m = re.search(r"/([^/?#]+)/?$", href.split("?")[0])
-                job_id = m.group(1) if m else href
-
-            title_elem = card.select_one("a.job-title")
-            title = title_elem.get_text(strip=True) if title_elem else ""
-            if not title:
-                return None
-
-            company_elem = card.select_one("span.company-name")
-            company = company_elem.get_text(strip=True) if company_elem else "Entreprise non précisée"
-
-            location = contract = salary = "Non précisé"
-            flex_wrap = card.select_one("div.d-flex.flex-wrap")
-            if flex_wrap:
-                texts = [s.get_text(strip=True) for s in flex_wrap.select("div.v-sheet")]
-                if texts:
-                    location = texts[0]
-                if len(texts) >= 2:
-                    contract = texts[1]
-                if len(texts) >= 3:
-                    salary = texts[2]
-
-            date_elem = card.select_one("p.text-pale-grey-40")
-            posted_at = date_elem.get_text(strip=True) if date_elem else ""
-            badge_elem = card.select_one("div.job-posting-offer-badge p")
-            badge = badge_elem.get_text(strip=True) if badge_elem else ""
-            if badge and posted_at:
-                posted_at = f"{badge} · {posted_at}"
-            elif badge:
-                posted_at = badge
-
-            return JobListing(
-                id=str(job_id),
-                title=title,
-                company=company,
-                location=location,
-                posted_at=posted_at,
-                contract_type=contract,
-                salary=salary,
-                experience="Non précisé",
-                description_snippet="",
-                url=job_url,
-            )
-        except Exception as e:
-            logger.warning(f"Erreur parsing card HTML : {e}")
-            return None
-
-    # -------------------------------------------------------------------------
-    # Recherche principale
+    # Point d'entrée public
     # -------------------------------------------------------------------------
 
     async def search(
@@ -306,46 +363,27 @@ class CadremploiScraper:
         contract_type: str = "all",
         limit: int = 10,
     ) -> list[JobListing]:
-        """Recherche des offres sur Cadremploi. Gère la pagination si limit > 50."""
-        results: list[JobListing] = []
-        page = 1
-        offers_per_page = 50
+        """Recherche des offres via l'API JSON, avec fallbacks SSR + CSS."""
 
-        while len(results) < limit:
-            url = self._build_search_url(keywords, location, contract_type, page)
-            logger.info(f"Recherche page {page} : {url}")
+        # Méthode 1 : API JSON (ne dépend pas de Cloudflare HTML)
+        results = await self._search_via_api(keywords, location, contract_type, limit)
+        if results:
+            return results[:limit]
 
-            soup = await self._get_page(url, referer=BASE_URL)
-            if soup is None:
-                break
+        # Méthode 2 : SSR Nuxt (__NUXT_DATA__) + CSS — uniquement si l'API échoue
+        logger.warning("API jobs_list vide, tentative SSR + CSS...")
+        from urllib.parse import urlencode
+        params = {"quoi": keywords, "ou": location}
+        if contract_type != "all" and contract_type in CONTRACT_TYPE_MAP:
+            params["typeContrat"] = CONTRACT_TYPE_MAP[contract_type]
+        url = f"{SEARCH_URL}?{urlencode(params)}"
 
-            # Méthode 1 : payload Nuxt SSR (données structurées, stables)
-            page_jobs = self._parse_nuxt_jobs(soup)
+        soup = await self._get_page(url, referer=BASE_URL)
+        if soup is None:
+            return []
 
-            # Méthode 2 : sélecteurs CSS (fallback)
-            if not page_jobs:
-                logger.info("Nuxt data vide, tentative parsing HTML...")
-                cards = self._extract_job_cards(soup)
-                page_jobs = [j for c in cards if (j := self._parse_job_card(c))]
-
-            if not page_jobs:
-                if page == 1:
-                    logger.warning("Aucune offre trouvée sur la première page (Nuxt + HTML).")
-                break
-
-            for job in page_jobs:
-                if len(results) >= limit:
-                    break
-                results.append(job)
-
-            if len(page_jobs) < offers_per_page:
-                break
-
-            page += 1
-            await asyncio.sleep(0.5)
-
-        logger.info(f"Recherche terminée : {len(results)} offres.")
-        return results
+        jobs = self._parse_nuxt_jobs(soup) or self._parse_html_jobs(soup)
+        return jobs[:limit]
 
     async def get_job_details(self, job_url: str) -> dict:
         """Récupère les détails complets d'une offre Cadremploi."""
@@ -353,14 +391,13 @@ class CadremploiScraper:
         soup, status_code = await self._get_page_with_status(job_url, referer=SEARCH_URL)
 
         if soup is None:
-            if status_code:
-                desc = (
-                    f"Cadremploi a retourné une erreur HTTP {status_code}.\n"
-                    f"Essayez d'ouvrir directement : {job_url}"
-                )
-            else:
-                desc = f"Impossible de joindre Cadremploi.\nLien direct : {job_url}"
-            return {"description": desc, "criteria": {}, "company_description": ""}
+            msg = (
+                f"Cadremploi a retourné une erreur HTTP {status_code}.\n"
+                f"Essayez d'ouvrir directement : {job_url}"
+                if status_code
+                else f"Impossible de joindre Cadremploi.\nLien direct : {job_url}"
+            )
+            return {"description": msg, "criteria": {}, "company_description": ""}
 
         description_parts = []
         company_description = ""
@@ -386,7 +423,6 @@ class CadremploiScraper:
                 current_h2 = ""
 
         description = "\n\n".join(description_parts)
-
         criteria = {}
         for item in soup.find_all(class_="info-item"):
             label_elem = item.select_one(".info-label")
@@ -404,34 +440,43 @@ class CadremploiScraper:
         }
 
     async def diagnose(self) -> dict:
-        """Diagnostic : retourne ce que Cadremploi renvoie depuis ce serveur."""
-        test_url = f"{SEARCH_URL}?{urlencode({'quoi': 'manager', 'ou': 'France'})}"
+        """Diagnostic complet : teste l'API JSON et la page HTML SSR."""
+        result = {"proxy_active": bool(_PROXY), "impersonate": "chrome136"}
+
+        # Test API JSON
+        try:
+            payload = {"keywords": "manager", "location": "France"}
+            r = await self._session.post(
+                JOBS_LIST_API,
+                headers={**HEADERS_JSON, "Referer": SEARCH_URL},
+                json=payload,
+                timeout=15,
+            )
+            result["api_status"] = r.status_code
+            if r.status_code == 200:
+                d = r.json()
+                jobs = d.get("jobPostings", [])
+                result["api_total"] = d.get("total", 0)
+                result["api_jobs_returned"] = len(jobs)
+                result["api_first_title"] = jobs[0].get("title", "") if jobs else ""
+        except Exception as e:
+            result["api_error"] = str(e)
+
+        # Test page HTML SSR
+        test_url = f"{SEARCH_URL}?quoi=manager&ou=France"
         response = await self._get_page_raw(test_url, referer=BASE_URL)
         if response is None:
-            return {"error": "Connexion impossible à Cadremploi", "url": test_url}
+            result["html_error"] = "Connexion impossible"
+        else:
+            html = response.text
+            soup = BeautifulSoup(html, "lxml")
+            result["html_status"] = response.status_code
+            result["html_title"] = soup.title.string.strip() if soup.title else ""
+            result["has_nuxt_data"] = bool(soup.find("script", id="__NUXT_DATA__"))
+            result["job_posting_cards"] = len(soup.find_all(class_="job-posting-card"))
+            result["html_preview"] = html[:300].replace("\n", " ")
 
-        html = response.text
-        soup = BeautifulSoup(html, "lxml")
-        title = soup.title.string.strip() if soup.title else "(no title)"
-        has_nuxt = bool(soup.find("script", id="__NUXT_DATA__"))
-        nuxt_size = len(soup.find("script", id="__NUXT_DATA__").string or "") if has_nuxt else 0
-        job_cards = len(soup.find_all(class_="job-posting-card"))
-        nuxt_jobs = len(self._parse_nuxt_jobs(soup)) if has_nuxt else 0
-
-        return {
-            "url": test_url,
-            "http_status": response.status_code,
-            "page_title": title,
-            "has_nuxt_data": has_nuxt,
-            "nuxt_data_size_bytes": nuxt_size,
-            "job_posting_cards_html": job_cards,
-            "jobs_from_nuxt": nuxt_jobs,
-            "response_size_bytes": len(html),
-            "proxy_active": bool(_PROXY),
-            "impersonate": "chrome136",
-            "html_preview": html[:500].replace("\n", " "),
-        }
+        return result
 
     async def close(self) -> None:
-        """Ferme la session HTTP."""
         await self._session.close()
