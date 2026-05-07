@@ -9,7 +9,6 @@ from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .scoring import JobScorer
 from .scraper import CadremploiScraper
 
 load_dotenv()
@@ -229,9 +228,6 @@ async def get_job_details(job_url: str) -> str:
         )
 
 
-_scorer = JobScorer()  # singleton — réutilise la clé API et le client async
-
-
 @mcp.tool()
 async def search_and_analyze(
     keywords: str,
@@ -240,21 +236,18 @@ async def search_and_analyze(
     user_profile: str = "",
 ) -> str:
     """
-    Recherche des offres Cadremploi et les classe par correspondance sémantique
-    avec un profil candidat (scoring via Claude).
+    Recherche des offres Cadremploi et analyse la correspondance avec un profil.
 
     Args:
         keywords: Mots-clés de recherche
         location: Localisation
         contract_type: Type de contrat
-        user_profile: Profil/CV — séniorité, compétences, secteur, contraintes géo.
-                      Ex: "20 ans d'expérience transport routier, ex-directeur
-                      exploitation, maîtrise TMS et réglementation sociale,
-                      région parisienne"
+        user_profile: Description du profil/CV pour scorer la correspondance.
+                      Ex: "20 ans d'expérience transport routier, ex-directeur exploitation,
+                           maîtrise TMS et réglementation sociale, région parisienne"
 
     Returns:
-        Offres triées par score décroissant, avec points forts et points de
-        vigilance pour chaque offre (si user_profile fourni et clé API dispo).
+        Offres avec score de correspondance si profil fourni
     """
     scraper = await _get_scraper()
     try:
@@ -270,54 +263,41 @@ async def search_and_analyze(
                 "Essayez des mots-clés différents ou une zone géographique plus large."
             )
 
-        # Scoring sémantique en parallèle si profil fourni
-        scores: list[dict | None] = [None] * len(jobs)
-        scoring_active = bool(user_profile) and _scorer.available
-        if scoring_active:
-            logger.info(f"Scoring de {len(jobs)} offres via Claude {_scorer.__class__.__name__}...")
-            scores = await _scorer.score_all(user_profile, jobs)
-
-        # Tri par score décroissant (offres non scorées en queue)
-        indexed = list(zip(jobs, scores))
-        if scoring_active:
-            indexed.sort(key=lambda p: (p[1] or {}).get("score", -1), reverse=True)
-
         lines = [
             f"## Analyse des offres Cadremploi ({len(jobs)} résultats)",
             f"**Recherche** : {keywords} | **Lieu** : {location} | **Contrat** : {contract_type}",
             "",
         ]
-        if user_profile:
-            lines.append(f"**Profil analysé** : {user_profile}")
-            if scoring_active:
-                lines.append(
-                    "\n> Scores et analyses générés par Claude Haiku 4.5 (analyse sémantique)."
-                )
-            elif user_profile and not _scorer.available:
-                lines.append(
-                    "\n> ⚠️ Scoring sémantique indisponible : `ANTHROPIC_API_KEY` n'est pas "
-                    "configurée sur le serveur. Les offres sont retournées sans scoring."
-                )
-            lines.append("")
 
-        for i, (job, score) in enumerate(indexed, 1):
+        profile_keywords: set[str] = set()
+        if user_profile:
+            lines += [
+                f"**Profil analysé** : {user_profile}",
+                "",
+                "> Les scores de correspondance sont calculés sur la base des mots-clés "
+                "communs entre le profil et chaque offre. Une analyse plus fine nécessite "
+                "de consulter les détails de chaque offre.",
+                "",
+            ]
+            profile_keywords = set(user_profile.lower().split())
+
+        for i, job in enumerate(jobs, 1):
             lines.append(f"---\n**Offre {i}**")
             lines.append(job.to_markdown())
 
-            if score and isinstance(score, dict) and "score" in score:
-                lines.append(f"\n🎯 **Score de correspondance** : {score['score']}/100")
-                pts = score.get("points_forts") or []
-                if pts:
-                    lines.append("\n**✅ Points forts :**")
-                    for p in pts:
-                        lines.append(f"- {p}")
-                vig = score.get("vigilance") or []
-                if vig:
-                    lines.append("\n**⚠️ Points de vigilance :**")
-                    for v in vig:
-                        lines.append(f"- {v}")
-            elif scoring_active:
-                lines.append("\n🎯 *Scoring échoué pour cette offre.*")
+            if user_profile:
+                stop_words = {
+                    "de", "la", "le", "les", "du", "des", "en", "et", "ou",
+                    "un", "une", "à", "au", "aux", "l", "d",
+                }
+                job_text = f"{job.title} {job.company} {job.description_snippet}".lower()
+                job_words = set(job_text.split())
+                meaningful_common = (profile_keywords & job_words) - stop_words
+                score = min(100, len(meaningful_common) * 10)
+                lines.append(
+                    f"\n🎯 **Score de correspondance** : {score}%"
+                    f" ({len(meaningful_common)} mots-clés en commun)"
+                )
 
             lines.append("")
 
